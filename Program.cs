@@ -1,0 +1,579 @@
+// BatteryFlyout —— Win11 快捷设置风格的设备电量卡片(托盘单图标 + 左键弹卡)。
+// 视觉/动效参考社区项目 FluentFlyout(unchihugo)对系统 flyout 的复刻手法:
+// DWM SystemBackdrop=Acrylic + 圆角 + 淡入上滑/失焦收回。
+// 数据源:HaloBattery(后台采集)写出的 history.json。
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Windows.UI.Notifications;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Forms;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using Application = System.Windows.Application;
+using Color = System.Windows.Media.Color;
+using MFontFamily = System.Windows.Media.FontFamily;
+using MHA = System.Windows.HorizontalAlignment;
+using MOrientation = System.Windows.Controls.Orientation;
+using Point = System.Drawing.Point;
+using Timer = System.Windows.Forms.Timer;
+
+namespace BatteryFlyout
+{
+    internal static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            Log("start");
+            Notifier.EnsureRegistered();   // Toast AUMID 注册(HKCU,无需管理员)
+            Application app = new Application();
+            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            new TrayHost();   // 自持有,随 app.Run 生命周期
+            app.Run();
+        }
+
+        public static void Log(string msg)
+        {
+            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "batteryflyout.log"),
+                DateTime.Now.ToString("HH:mm:ss ") + msg + Environment.NewLine); } catch { }
+        }
+    }
+
+    // ---------------- 数据 ----------------
+    class DevInfo
+    {
+        public string Emoji, Name;
+        public double? Pct;
+        public bool Offline;
+    }
+
+    // 自建采集:鼠标 = YJX-CHIP 协议直读(Python/hidapi),耳机 = WinRT 电池(PowerShell)。
+    // 蓝牙耳机空闲断连时 WinRT 读不到,保留最后已知值,10 分钟无更新标记离线。
+    static class Collector
+    {
+        static readonly string AppDir = AppDomain.CurrentDomain.BaseDirectory;
+        static readonly Dictionary<string, (double? Pct, DateTime Seen)> cache = new();
+
+        public static void RefreshAll()
+        {
+            var m = RunPython();
+            Program.Log("collect mouse=" + (m.HasValue ? m.Value.ToString() : "null"));
+            if (m.HasValue) cache["mchose:a8a5"] = (m.Value, DateTime.UtcNow);
+            foreach (var dev in RunPowerShell())   // PnP 蓝牙电池属性(系统设置同源),动态列表
+            {
+                Program.Log("collect bt " + dev.Item1 + "=" + dev.Item2);
+                cache["bt:" + dev.Item1] = (dev.Item2, DateTime.UtcNow);
+            }
+        }
+
+        public static List<DevInfo> Snapshot()
+        {
+            var now = DateTime.UtcNow;
+            var list = new List<DevInfo>();
+            cache.TryGetValue("mchose:a8a5", out var mv);
+            list.Add(new DevInfo
+            {
+                Emoji = "🖱",
+                Name = "无线鼠标",
+                Pct = mv.Pct,
+                Offline = mv.Pct == null || (now - mv.Seen).TotalSeconds > 600,
+            });
+            foreach (var kv in cache.Where(k => k.Key.StartsWith("bt:", StringComparison.Ordinal))
+                                     .OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                var nm = kv.Key.Substring(3);
+                list.Add(new DevInfo
+                {
+                    Emoji = GuessEmoji(nm),
+                    Name = nm,
+                    Pct = kv.Value.Pct,
+                    Offline = kv.Value.Pct == null || (now - kv.Value.Seen).TotalSeconds > 600,
+                });
+            }
+            return list;
+        }
+
+        static string GuessEmoji(string name)
+        {
+            var n = name.ToLowerInvariant();
+            if (n.Contains("耳机") || n.Contains("headset") || n.Contains("earbud") || n.Contains("buds")) return "🎧";
+            if (n.Contains("键盘") || n.Contains("keyboard") || n.Contains("k3") || n.Contains("a3")) return "⌨";
+            if (n.Contains("鼠标") || n.Contains("mouse")) return "🖱";
+            return "🔋";
+        }
+
+        static double? RunPython()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(
+                    @"D:\WORK\env\venvs\agent\Scripts\python.exe",
+                    "-I \"" + Path.Combine(AppDir, "scripts", "yjx_battery.py") + "\"")
+                { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+                using var p = Process.Start(psi);
+                string output = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(8000);
+                var m = Regex.Match(output, @"MOUSE\|(\d+)");
+                return m.Success ? double.Parse(m.Groups[1].Value) : (double?)null;
+            }
+            catch { return null; }
+        }
+
+        static List<Tuple<string, double>> RunPowerShell()
+        {
+            var result = new List<Tuple<string, double>>();
+            try
+            {
+                var psi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" +
+                    Path.Combine(AppDir, "scripts", "bt_battery.ps1") + "\"")
+                { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
+                  StandardOutputEncoding = System.Text.Encoding.UTF8 };
+                using var p = Process.Start(psi);
+                string output = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(20000);
+                foreach (var line in output.Split('\n'))
+                {
+                    var parts = line.Trim().Split('|');
+                    if (parts.Length != 2) continue;
+                    double pct;
+                    if (double.TryParse(parts[1], out pct))
+                        result.Add(Tuple.Create(parts[0], pct));
+                }
+            }
+            catch { }
+            return result;
+        }
+    }
+
+    // ---------------- Windows 通知 ----------------
+    // 未打包应用弹 Toast:Win10 2004+ 支持 HKCU\Software\Classes\AppUserModelId\<AUMID>
+    // 注册表注册(DisplayName 即通知中心显示名),无需 Start Menu 快捷方式、无需管理员。
+    static class Notifier
+    {
+        const string AumId = "BatteryFlyout";
+
+        public static void EnsureRegistered()
+        {
+            try
+            {
+                using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                    @"Software\Classes\AppUserModelId\" + AumId);
+                k.SetValue("DisplayName", "设备电量");
+            }
+            catch (Exception ex) { Program.Log("notify register ERR: " + ex.Message); }
+        }
+
+        public static void Show(string body)
+        {
+            try
+            {
+                var xml = new Windows.Data.Xml.Dom.XmlDocument();
+                xml.LoadXml(
+                    "<toast><visual><binding template=\"ToastGeneric\">" +
+                    "<text>设备电量提醒</text>" +
+                    "<text>" + Escape(body) + "</text>" +
+                    "</binding></visual></toast>");
+                ToastNotificationManager.CreateToastNotifier(AumId)
+                    .Show(new ToastNotification(xml));
+            }
+            catch (Exception ex) { Program.Log("notify ERR: " + ex.Message); }
+        }
+
+        static string Escape(string s)
+        {
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        }
+    }
+
+    // ---------------- 托盘 ----------------
+    class TrayHost : IDisposable
+    {
+        readonly NotifyIcon tray;
+        readonly Timer timer;
+        List<DevInfo> devs;
+        Flyout flyout;
+        bool collecting;
+        readonly Dictionary<string, bool> lowNotified = new Dictionary<string, bool>();
+
+        public TrayHost()
+        {
+            devs = new List<DevInfo>();
+            timer = new Timer { Interval = 45000 };
+            timer.Tick += (s, e) => Refresh();
+
+            tray = new NotifyIcon
+            {
+                Text = "设备电量 — 左键查看",
+                Visible = true,
+            };
+            tray.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left) ShowFlyout();
+            };
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("显示电量卡片", null, (s, e) => ShowFlyout());
+            menu.Items.Add("刷新", null, (s, e) => Refresh(true));
+            menu.Items.Add("退出", null, (s, e) => { tray.Visible = false; Application.Current.Shutdown(); });
+            tray.ContextMenuStrip = menu;
+            timer.Start();
+            Refresh();   // 必须在 tray 就绪之后,否则 ApplyIcon 撞空引用会卡死采集锁
+        }
+
+        void Refresh(bool manual = false)
+        {
+            if (collecting) return;
+            collecting = true;
+            Task.Run(() =>
+            {
+                try
+                {
+                    Collector.RefreshAll();
+                    var s = Collector.Snapshot();
+                    Application.Current.Dispatcher.Invoke(() =>
+                    {
+                        devs = s;
+                        ApplyIcon();
+                        CheckNotify(s);
+                        if (manual) Program.Log("refresh done");
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Program.Log("refresh ERR: " + ex.Message);
+                }
+                finally
+                {
+                    collecting = false;   // 无论成败都释放,采集永不锁死
+                }
+            });
+        }
+
+        // 低电提醒:设备 ≤20% 弹一次系统 Toast(每台设备每次事件只弹一次),
+        // 回充到 30% 以上才重新布防,避免 19/21 读数横跳反复提醒。
+        void CheckNotify(List<DevInfo> list)
+        {
+            foreach (var d in list)
+            {
+                if (!d.Pct.HasValue || d.Offline) continue;
+                int pct = (int)Math.Round(d.Pct.Value);
+                if (pct <= 20)
+                {
+                    if (lowNotified.TryGetValue(d.Name, out bool done) && done) continue;
+                    lowNotified[d.Name] = true;
+                    Notifier.Show(d.Name + " 电量已到 " + pct + "%，记得充电");
+                    Program.Log("notify low " + d.Name + "=" + pct);
+                }
+                else if (pct >= 30)
+                {
+                    lowNotified[d.Name] = false;   // 回充,重新布防
+                }
+            }
+        }
+
+        // GetHicon 造的 HICON 必须显式 DestroyIcon 释放(Icon.FromHandle 不接管所有权)。
+        // 漏掉它 = 每轮采集泄漏 1 个 USER + 3 个 GDI 句柄,Windows 单进程配额 10000,
+        // 45s 一轮 → 约 5.2 天磨光配额后进程被静默终止(无崩溃日志/无 WER)。2026-11-28 修复。
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool DestroyIcon(IntPtr hIcon);
+
+        int lastIconPct = int.MinValue;   // 上次绘制的电量值,相同则跳过重建
+
+        // 图标 = 电池外形,内部按最低电量填充(低电变红)
+        void ApplyIcon()
+        {
+            try
+            {
+                if (tray == null) return;
+                var valid = devs.Where(d => d.Pct.HasValue && !d.Offline).Select(d => d.Pct.Value).ToList();
+                int pct = valid.Count > 0 ? (int)Math.Round(valid.Min()) : -1;
+
+                // 短路:电量没变就不重建图标,句柄增长趋零
+                if (pct == lastIconPct) return;
+                lastIconPct = pct;
+
+                bool low = pct >= 0 && pct <= 20;
+                var outline = low ? System.Drawing.Color.FromArgb(255, 255, 92, 92) : System.Drawing.Color.White;
+                var fillColor = low ? System.Drawing.Color.FromArgb(255, 255, 92, 92) : System.Drawing.Color.FromArgb(255, 76, 194, 255);
+
+                using var bmp = new Bitmap(32, 32);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var pen = new System.Drawing.Pen(outline, 2f))
+                    using (var body = RoundedRect(new Rectangle(4, 9, 21, 14), 3))
+                        g.DrawPath(pen, body);
+                    using (var cap = new SolidBrush(outline))
+                        g.FillRectangle(cap, 26, 13, 3, 6);
+                    if (pct > 0)
+                    {
+                        int w = (int)Math.Max(2.0, 17.0 * Math.Min(100, pct) / 100.0);
+                        using var fillBrush = new SolidBrush(fillColor);
+                        using (var inner = RoundedRect(new Rectangle(6, 11, w, 10), 2))
+                            g.FillPath(fillBrush, inner);
+                    }
+                }
+                // 用 Clone 拿到独立 Icon,随后立刻 DestroyIcon 释放原始 HICON;
+                // 这样交给 tray 的是托管副本,不依赖 GDI 句柄存活。
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using var src = Icon.FromHandle(hIcon);
+                    var old = tray.Icon;
+                    tray.Icon = (Icon)src.Clone();
+                    old?.Dispose();
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);   // 关键:不 Destroy 就会累积泄漏
+                }
+            }
+            catch { }
+        }
+
+        static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            var path = new GraphicsPath();
+            int d = radius * 2;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        void ShowFlyout()
+        {
+            Refresh();
+            if (flyout == null) flyout = new Flyout(() => devs);
+            flyout.Popup();
+        }
+
+        public void Dispose() { timer?.Dispose(); tray?.Dispose(); }
+    }
+
+    // ---------------- 卡片窗口 ----------------
+    class Flyout : Window
+    {
+        const double WidthDip = 340;
+        readonly Func<List<DevInfo>> source;
+        readonly Storyboard fadeIn, fadeOut;
+        readonly System.Windows.Media.TranslateTransform shift;
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+
+        [DllImport("user32.dll")]
+        static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct AccentPolicy { public int AccentState, AccentFlags; public uint GradientColor; public int AnimationId; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct WindowCompositionAttributeData { public int Attribute; public IntPtr Data; public int SizeOfData; }
+
+        // 着色亚克力(ACCENT_ENABLE_ACRYLICBLURBEHIND):不随系统主题变色,锁定深色玻璃
+        void EnableAcrylic()
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            var accent = new AccentPolicy
+            {
+                AccentState = 4,               // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                GradientColor = 0xB4FFFFFFu,   // ABGR:70% 白 tint(浅色玻璃)
+            };
+            IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(accent));
+            Marshal.StructureToPtr(accent, ptr, false);
+            var data = new WindowCompositionAttributeData
+            {
+                Attribute = 19,                // WCA_ACCENT_POLICY
+                Data = ptr,
+                SizeOfData = Marshal.SizeOf(accent),
+            };
+            SetWindowCompositionAttribute(hwnd, ref data);
+            Marshal.FreeHGlobal(ptr);
+        }
+
+        public Flyout(Func<List<DevInfo>> source)
+        {
+            this.source = source;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = System.Windows.Media.Brushes.Transparent;
+            ResizeMode = ResizeMode.NoResize;
+            ShowInTaskbar = false;
+            Topmost = true;
+            ShowActivated = true;
+            Width = WidthDip;
+            SizeToContent = SizeToContent.Height;
+
+            // 深色着色亚克力;失败则退化为近实心深色
+            try
+            {
+                SourceInitialized += (s, e) => EnableAcrylic();
+            }
+            catch { }
+
+            var root = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x28, 0x00, 0x00, 0x00)),
+                BorderThickness = new Thickness(1),
+            };
+            Content = root;
+
+            shift = new System.Windows.Media.TranslateTransform(0, 24);
+            root.RenderTransform = shift;   // 顶层 Window 不支持 RenderTransform,位移落在内容 Border 上
+
+            fadeIn = new Storyboard();
+            AddFade(fadeIn, 0, 1, 160);
+            var yAnim = new DoubleAnimation(24, 0, TimeSpan.FromMilliseconds(220))
+            { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+            Storyboard.SetTarget(yAnim, root);
+            Storyboard.SetTargetProperty(yAnim,
+                new PropertyPath("RenderTransform.Y"));
+            fadeIn.Children.Add(yAnim);
+
+            fadeOut = new Storyboard();
+            AddFade(fadeOut, 1, 0, 120);
+            fadeOut.Completed += (s, e) => Hide();
+        }
+
+        static void AddFade(Storyboard sb, double from, double to, int ms)
+        {
+            var a = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(ms))
+            { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+            Storyboard.SetTargetProperty(a, new PropertyPath("Opacity"));
+            sb.Children.Add(a);
+        }
+
+        public void Popup()
+        {
+            BuildContent();
+            var wa = SystemParameters.WorkArea;
+            var root = (Border)Content;
+            root.Measure(new System.Windows.Size(WidthDip, double.PositiveInfinity));
+            double h = root.DesiredSize.Height + 2;   // + 上下 1px 边框
+            Left = wa.Right - Width - 16;
+            Top = wa.Bottom - h - 16;
+            Opacity = 0;
+            shift.Y = 24;
+            Show();
+            Activate();
+            BeginStoryboard(fadeIn);
+        }
+
+        void BuildContent()
+        {
+            var root = (Border)Content;
+            var stack = new StackPanel();
+            root.Child = stack;
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "设备电量",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x5C, 0x5C, 0x5C)),
+                Margin = new Thickness(18, 14, 18, 6),
+                FontWeight = FontWeights.SemiBold,
+            });
+
+            var devs = source() ?? new List<DevInfo>();
+            if (devs.Count == 0)
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = "无设备数据",
+                    FontSize = 13,
+                    Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x5C, 0x5C, 0x5C)),
+                    Margin = new Thickness(18, 8, 18, 16),
+                });
+            }
+            foreach (var d in devs)
+            {
+                var row = new Grid { Margin = new Thickness(18, 6, 18, 8) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var name = new StackPanel { Orientation = MOrientation.Horizontal };
+                name.Children.Add(new TextBlock
+                { Text = d.Emoji + "  ", FontSize = 15, FontFamily = new MFontFamily("Segoe UI Emoji") });
+                name.Children.Add(new TextBlock
+                {
+                    Text = d.Name + (d.Offline ? "(离线)" : ""),
+                    FontSize = 14,
+                    FontFamily = new MFontFamily("Segoe UI Variable Display, Segoe UI"),
+                    Foreground = new SolidColorBrush(d.Offline
+                        ? Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A) : Color.FromArgb(0xFF, 0x1B, 0x1B, 0x1B)),
+                });
+                Grid.SetColumn(name, 0);
+                row.Children.Add(name);
+
+                var pct = new TextBlock
+                {
+                    Text = d.Pct.HasValue ? Math.Round(d.Pct.Value) + "%" : "--",
+                    FontSize = 15,
+                    FontWeight = FontWeights.SemiBold,
+                    FontFamily = new MFontFamily("Segoe UI Variable Display, Segoe UI"),
+                    Foreground = new SolidColorBrush(d.Offline
+                        ? Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A) : Color.FromArgb(0xFF, 0x1B, 0x1B, 0x1B)),
+                };
+                Grid.SetColumn(pct, 1);
+                row.Children.Add(pct);
+
+                var bar = new Border
+                {
+                    Height = 5,
+                    CornerRadius = new CornerRadius(2.5),
+                    Background = new SolidColorBrush(Color.FromArgb(0xFF, 0xE2, 0xE2, 0xE2)),
+                };
+                var barRow = new Grid { Margin = new Thickness(18, 8, 18, 0) };
+                barRow.Children.Add(bar);
+                if (d.Pct.HasValue && !d.Offline)
+                {
+                    var fill = new Border
+                    {
+                        CornerRadius = new CornerRadius(2.5),
+                        Background = new SolidColorBrush(d.Pct.Value <= 20
+                            ? Color.FromArgb(0xFF, 0xE8, 0x11, 0x23) : Color.FromArgb(0xFF, 0x00, 0x67, 0xC0)),
+                        HorizontalAlignment = MHA.Left,
+                        Width = Math.Max(2, (WidthDip - 36) * Math.Min(100, d.Pct.Value) / 100),
+                    };
+                    bar.Child = fill;
+                }
+                var cell = new StackPanel();
+                cell.Children.Add(row);
+                cell.Children.Add(barRow);
+                stack.Children.Add(cell);
+            }
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "数据源 HaloBattery · " + DateTime.Now.ToString("HH:mm"),
+                FontSize = 10,
+                Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x66, 0x66, 0x66)),
+                Margin = new Thickness(18, 2, 18, 10),
+                TextAlignment = TextAlignment.Right,
+            });
+
+            Deactivated -= OnDeactivated;
+            Deactivated += OnDeactivated;
+            KeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Escape) BeginStoryboard(fadeOut); };
+        }
+
+        void OnDeactivated(object sender, EventArgs e) => BeginStoryboard(fadeOut);
+    }
+}
