@@ -33,13 +33,14 @@ namespace BatteryFlyout
     internal static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             Log("start");
             Notifier.EnsureRegistered();   // Toast AUMID 注册(HKCU,无需管理员)
             Application app = new Application();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            new TrayHost();   // 自持有,随 app.Run 生命周期
+            bool startFlyout = args.Length > 0 && args[0] == "--flyout";   // 启动即弹卡(不抢焦点)
+            new TrayHost(startFlyout);   // 自持有,随 app.Run 生命周期
             app.Run();
         }
 
@@ -162,17 +163,45 @@ namespace BatteryFlyout
     // 注册表注册(DisplayName 即通知中心显示名),无需 Start Menu 快捷方式、无需管理员。
     static class Notifier
     {
-        const string AumId = "BatteryFlyout";
+        const string AumId = "BatteryFlyout.App";   // 通知平台按 AUMID 缓存图标,曾因缓存不刷新而改名
 
         public static void EnsureRegistered()
         {
             try
             {
+                string iconPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "notify-icon.png");
+                EnsureIconFile(iconPath);
                 using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
                     @"Software\Classes\AppUserModelId\" + AumId);
                 k.SetValue("DisplayName", "设备电量");
+                if (File.Exists(iconPath)) k.SetValue("IconUri", iconPath);
             }
             catch (Exception ex) { Program.Log("notify register ERR: " + ex.Message); }
+        }
+
+        // Toast 头图标:与托盘同款的电池图形,启动时生成一次(IconUri 注册表指向它)
+        static void EnsureIconFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) return;
+                using var bmp = new Bitmap(96, 96);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    var blue = System.Drawing.Color.FromArgb(255, 0, 103, 192);
+                    using (var pen = new System.Drawing.Pen(blue, 6f))
+                    using (var body = TrayHost.RoundedRect(new Rectangle(6, 26, 62, 44), 8))
+                        g.DrawPath(pen, body);
+                    using (var cap = new SolidBrush(blue))
+                        g.FillRectangle(cap, 70, 38, 10, 20);
+                    using (var fill = new SolidBrush(blue))
+                    using (var inner = TrayHost.RoundedRect(new Rectangle(14, 34, 36, 28), 4))
+                        g.FillPath(fill, inner);
+                }
+                bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            catch { }
         }
 
         public static void Show(string body)
@@ -205,10 +234,13 @@ namespace BatteryFlyout
         List<DevInfo> devs;
         Flyout flyout;
         bool collecting;
+        readonly bool noActivate;
+        readonly System.Threading.ManualResetEventSlim firstSnapshot = new System.Threading.ManualResetEventSlim();
         readonly Dictionary<string, bool> lowNotified = new Dictionary<string, bool>();
 
-        public TrayHost()
+        public TrayHost(bool startFlyout = false)
         {
+            noActivate = startFlyout;
             devs = new List<DevInfo>();
             timer = new Timer { Interval = 45000 };
             timer.Tick += (s, e) => Refresh();
@@ -229,6 +261,9 @@ namespace BatteryFlyout
             tray.ContextMenuStrip = menu;
             timer.Start();
             Refresh();   // 必须在 tray 就绪之后,否则 ApplyIcon 撞空引用会卡死采集锁
+            if (startFlyout)   // --flyout:等首轮采集出数后再弹,不抢焦点(截图/程序化调用用)
+                Task.Run(() => firstSnapshot.Wait(20000))
+                    .ContinueWith(_ => Application.Current.Dispatcher.BeginInvoke(new Action(ShowFlyout)));
         }
 
         void Refresh(bool manual = false)
@@ -244,6 +279,7 @@ namespace BatteryFlyout
                     Application.Current.Dispatcher.Invoke(() =>
                     {
                         devs = s;
+                        if (s.Count > 0) firstSnapshot.Set();
                         ApplyIcon();
                         CheckNotify(s);
                         if (manual) Program.Log("refresh done");
@@ -343,7 +379,7 @@ namespace BatteryFlyout
             catch { }
         }
 
-        static GraphicsPath RoundedRect(Rectangle r, int radius)
+        internal static GraphicsPath RoundedRect(Rectangle r, int radius)
         {
             var path = new GraphicsPath();
             int d = radius * 2;
@@ -358,7 +394,7 @@ namespace BatteryFlyout
         void ShowFlyout()
         {
             Refresh();
-            if (flyout == null) flyout = new Flyout(() => devs);
+            if (flyout == null) flyout = new Flyout(() => devs, noActivate);
             flyout.Popup();
         }
 
@@ -372,6 +408,7 @@ namespace BatteryFlyout
         readonly Func<List<DevInfo>> source;
         readonly Storyboard fadeIn, fadeOut;
         readonly System.Windows.Media.TranslateTransform shift;
+        readonly bool noActivate;
 
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
@@ -406,7 +443,7 @@ namespace BatteryFlyout
             Marshal.FreeHGlobal(ptr);
         }
 
-        public Flyout(Func<List<DevInfo>> source)
+        public Flyout(Func<List<DevInfo>> source, bool noActivate = false)
         {
             this.source = source;
             WindowStyle = WindowStyle.None;
@@ -415,7 +452,8 @@ namespace BatteryFlyout
             ResizeMode = ResizeMode.NoResize;
             ShowInTaskbar = false;
             Topmost = true;
-            ShowActivated = true;
+            ShowActivated = !noActivate;   // --flyout 截图模式:不抢焦点
+            this.noActivate = noActivate;
             Width = WidthDip;
             SizeToContent = SizeToContent.Height;
 
@@ -472,7 +510,7 @@ namespace BatteryFlyout
             Opacity = 0;
             shift.Y = 24;
             Show();
-            Activate();
+            if (!noActivate) Activate();
             BeginStoryboard(fadeIn);
         }
 
@@ -562,15 +600,18 @@ namespace BatteryFlyout
 
             stack.Children.Add(new TextBlock
             {
-                Text = "数据源 HaloBattery · " + DateTime.Now.ToString("HH:mm"),
+                Text = DateTime.Now.ToString("HH:mm"),
                 FontSize = 10,
                 Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x66, 0x66, 0x66)),
                 Margin = new Thickness(18, 2, 18, 10),
                 TextAlignment = TextAlignment.Right,
             });
 
-            Deactivated -= OnDeactivated;
-            Deactivated += OnDeactivated;
+            if (!noActivate)   // --flyout 截图模式:常驻不自动收回,直到进程退出
+            {
+                Deactivated -= OnDeactivated;
+                Deactivated += OnDeactivated;
+            }
             KeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Escape) BeginStoryboard(fadeOut); };
         }
 

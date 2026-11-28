@@ -11,6 +11,16 @@ Windows 托盘设备电量卡片：一个托盘图标，左键弹出 Win11 快�
 - **低电提醒**：设备 ≤20% 时弹一次 Windows 通知（Toast），回充到 30% 以上才重新布防，不会反复刷屏
 - **45 秒自动采集**，设备断连时保留最后已知电量，10 分钟无更新标记"离线"
 
+## 效果
+
+左键托盘图标弹出电量卡片：
+
+![电量卡片](screenshots/flyout.png)
+
+任一设备掉到 20% 时弹一次系统通知：
+
+![低电 Toast 提醒](screenshots/toast.png)
+
 ## 数据来源
 
 | 设备 | 采集方式 |
@@ -35,6 +45,7 @@ dotnet build -c Release
 - **鼠标采集路径**：`Program.cs` 的 `RunPython()` 里硬编码了本机 Python 路径，用之前改成自己的（装了 `hidapi` 包的 Python，或直接改成 PATH 里的 `python.exe`）
 - 没有对应硬件的鼠标可以注释掉 `RunPython()` 调用，卡片只显示蓝牙设备
 - 开机自启：给 exe 建个快捷方式丢进 `shell:startup` 即可
+- `BatteryFlyout.exe --flyout`：启动即弹卡（不抢焦点，适合截图 / 程序化调用）
 
 ## License
 
