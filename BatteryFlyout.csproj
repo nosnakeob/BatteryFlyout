@@ -11,11 +11,11 @@
     <AssemblyName>BatteryFlyout</AssemblyName>
     <StartupObject>BatteryFlyout.Program</StartupObject>
     <AssemblyTitle>BatteryFlyout</AssemblyTitle>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
   </PropertyGroup>
 
   <ItemGroup>
-    <Content Include="scripts\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="scripts\bt_battery.ps1;scripts\yjx_battery.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

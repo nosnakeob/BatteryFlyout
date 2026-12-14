@@ -9,7 +9,7 @@ Windows 托盘设备电量卡片：一个托盘图标，左键弹出 Win11 快�
 - **托盘图标**：电池外形，按当前最低电量填充，≤20% 变红
 - **左键弹卡**：Acrylic 亚克力卡片，淡入上滑 / 失焦自动收回，视觉与动效参考社区项目 [FluentFlyout](https://github.com/unchihugo/FluentFlyout) 对系统 flyout 的复刻手法
 - **低电提醒**：设备 ≤20% 时弹一次 Windows 通知（Toast），回充到 30% 以上才重新布防，不会反复刷屏
-- **45 秒自动采集**，设备断连时保留最后已知电量，10 分钟无更新标记"离线"
+- **45 秒自动采集**，设备断连时保留最后已知电量，10 分钟无更新标记"离线"，24 小时后清除过期读数
 
 ## 效果
 
@@ -42,10 +42,10 @@ dotnet build -c Release
 
 ## 使用注意
 
-- **鼠标采集路径**：`Program.cs` 的 `RunPython()` 里硬编码了本机 Python 路径，用之前改成自己的（装了 `hidapi` 包的 Python，或直接改成 PATH 里的 `python.exe`）
-- 没有对应硬件的鼠标可以注释掉 `RunPython()` 调用，卡片只显示蓝牙设备
-- 开机自启：给 exe 建个快捷方式丢进 `shell:startup` 即可
-- `BatteryFlyout.exe --flyout`：启动即弹卡（不抢焦点，适合截图 / 程序化调用）
+- 鼠标采集默认使用 PATH 中的 python.exe。可在程序旁放置 python-path.txt，第一行填写安装了 hidapi 的 Python 绝对路径（不加引号），或填 off 跳过鼠标采集。环境变量 BATTERYFLYOUT_PYTHON 优先于该文件。
+- 同一 Windows 会话仅保留一个实例。重复启动会直接退出，追加 --flyout 可唤起已有卡片。
+- 鼠标与蓝牙并行采集，超时分别为 8 秒和 20 秒。左键查看缓存，右键可手动刷新。悬停显示最低电量与在线设备数。
+- 日志位于 %TEMP%/batteryflyout.log，达到 512 KiB 后保留上一份。
 
 ## License
 

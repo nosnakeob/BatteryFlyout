@@ -4,3 +4,4 @@ obj/
 *.user
 *.bak-*
 scripts/probe_kb*.py
+python-path.txt

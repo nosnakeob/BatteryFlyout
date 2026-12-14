@@ -1,7 +1,7 @@
 // BatteryFlyout —— Win11 快捷设置风格的设备电量卡片(托盘单图标 + 左键弹卡)。
 // 视觉/动效参考社区项目 FluentFlyout(unchihugo)对系统 flyout 的复刻手法:
 // DWM SystemBackdrop=Acrylic + 圆角 + 淡入上滑/失焦收回。
-// 数据源:HaloBattery(后台采集)写出的 history.json。
+// 数据源: HID 接收器与 Windows 蓝牙设备属性。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,20 +35,42 @@ namespace BatteryFlyout
         [STAThread]
         static void Main(string[] args)
         {
+            using var signal = new System.Threading.EventWaitHandle(false,
+                System.Threading.EventResetMode.AutoReset, @"Local\BatteryFlyout.Show");
+            using var instance = new System.Threading.Mutex(false, @"Local\BatteryFlyout.Instance", out bool first);
+            if (!first)
+            {
+                if (args.Contains("--flyout")) signal.Set();
+                return;
+            }
             Log("start");
             Notifier.EnsureRegistered();   // Toast AUMID 注册(HKCU,无需管理员)
             Application app = new Application();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             bool startFlyout = args.Length > 0 && args[0] == "--flyout";   // 启动即弹卡(不抢焦点)
-            new TrayHost(startFlyout);   // 自持有,随 app.Run 生命周期
-            app.Run();
+            using var host = new TrayHost(startFlyout);
+            var request = System.Threading.ThreadPool.RegisterWaitForSingleObject(signal,
+                (_, _) => app.Dispatcher.BeginInvoke(new Action(host.ShowFlyout)), null, -1, false);
+            try { app.Run(); }
+            finally { request.Unregister(null); }
         }
 
         public static void Log(string msg)
         {
-            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "batteryflyout.log"),
-                DateTime.Now.ToString("HH:mm:ss ") + msg + Environment.NewLine); } catch { }
+            lock (logLock)
+            {
+                try
+                {
+                    var file = Path.Combine(Path.GetTempPath(), "batteryflyout.log");
+                    if (File.Exists(file) && new FileInfo(file).Length >= 512 * 1024)
+                        File.Move(file, file + ".1", true);
+                    File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + msg + Environment.NewLine);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
+        static readonly object logLock = new();
     }
 
     // ---------------- 数据 ----------------
@@ -68,14 +90,15 @@ namespace BatteryFlyout
 
         public static void RefreshAll()
         {
-            var m = RunPython();
-            Program.Log("collect mouse=" + (m.HasValue ? m.Value.ToString() : "null"));
+            var mouse = Task.Run(RunPython);
+            var devices = RunPowerShell();
+            var m = mouse.GetAwaiter().GetResult();
             if (m.HasValue) cache["mchose:a8a5"] = (m.Value, DateTime.UtcNow);
-            foreach (var dev in RunPowerShell())   // PnP 蓝牙电池属性(系统设置同源),动态列表
-            {
-                Program.Log("collect bt " + dev.Item1 + "=" + dev.Item2);
+            foreach (var dev in devices)
                 cache["bt:" + dev.Item1] = (dev.Item2, DateTime.UtcNow);
-            }
+            foreach (var key in cache.Where(x => (DateTime.UtcNow - x.Value.Seen).TotalHours > 24).Select(x => x.Key).ToArray())
+                cache.Remove(key);
+            Program.Log($"collected mouse={m.HasValue} bluetooth={devices.Count}");
         }
 
         public static List<DevInfo> Snapshot()
@@ -114,21 +137,41 @@ namespace BatteryFlyout
             return "🔋";
         }
 
+        static string ReadOutput(ProcessStartInfo psi, int timeout)
+        {
+            psi.RedirectStandardOutput = true;
+            psi.StandardOutputEncoding = System.Text.Encoding.UTF8;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            using var child = Process.Start(psi);
+            var output = child.StandardOutput.ReadToEndAsync();
+            var completed = Task.WhenAll(output, child.WaitForExitAsync());
+            if (!completed.Wait(timeout))
+            {
+                if (!child.HasExited) child.Kill(entireProcessTree: true);
+                throw new TimeoutException("collector timed out");
+            }
+            if (child.ExitCode != 0) throw new InvalidOperationException("exit " + child.ExitCode);
+            return output.Result;
+        }
+
         static double? RunPython()
         {
             try
             {
-                var psi = new ProcessStartInfo(
-                    @"D:\WORK\env\venvs\agent\Scripts\python.exe",
-                    "-I \"" + Path.Combine(AppDir, "scripts", "yjx_battery.py") + "\"")
-                { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
-                using var p = Process.Start(psi);
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(8000);
-                var m = Regex.Match(output, @"MOUSE\|(\d+)");
-                return m.Success ? double.Parse(m.Groups[1].Value) : (double?)null;
+                var exe = Environment.GetEnvironmentVariable("BATTERYFLYOUT_PYTHON");
+                var config = Path.Combine(AppDir, "python-path.txt");
+                if (string.IsNullOrWhiteSpace(exe) && File.Exists(config)) exe = File.ReadAllText(config).Trim();
+                if (string.Equals(exe, "off", StringComparison.OrdinalIgnoreCase)) return null;
+                if (string.IsNullOrWhiteSpace(exe)) exe = "python.exe";
+                var psi = new ProcessStartInfo(exe);
+                psi.ArgumentList.Add("-I");
+                psi.ArgumentList.Add(Path.Combine(AppDir, "scripts", "yjx_battery.py"));
+                var match = Regex.Match(ReadOutput(psi, 8000), @"(?m)^MOUSE\|([0-9]{1,3})(?:\||\s*$)");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int pct) && pct <= 100) return pct;
             }
-            catch { return null; }
+            catch (Exception e) { Program.Log("mouse: " + e.GetType().Name); }
+            return null;
         }
 
         static List<Tuple<string, double>> RunPowerShell()
@@ -136,24 +179,18 @@ namespace BatteryFlyout
             var result = new List<Tuple<string, double>>();
             try
             {
-                var psi = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" +
-                    Path.Combine(AppDir, "scripts", "bt_battery.ps1") + "\"")
-                { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
-                  StandardOutputEncoding = System.Text.Encoding.UTF8 };
-                using var p = Process.Start(psi);
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(20000);
-                foreach (var line in output.Split('\n'))
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+                    @"WindowsPowerShell\v1.0\powershell.exe"));
+                foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                         "-File", Path.Combine(AppDir, "scripts", "bt_battery.ps1") }) psi.ArgumentList.Add(arg);
+                foreach (var line in ReadOutput(psi, 20000).Split('\n'))
                 {
-                    var parts = line.Trim().Split('|');
-                    if (parts.Length != 2) continue;
-                    double pct;
-                    if (double.TryParse(parts[1], out pct))
-                        result.Add(Tuple.Create(parts[0], pct));
+                    int split = line.LastIndexOf('|');
+                    if (split > 0 && int.TryParse(line.Substring(split + 1), out int pct) && pct >= 0 && pct <= 100)
+                        result.Add(Tuple.Create(line.Substring(0, split), (double)pct));
                 }
             }
-            catch { }
+            catch (Exception e) { Program.Log("bluetooth: " + e.GetType().Name); }
             return result;
         }
     }
@@ -233,7 +270,7 @@ namespace BatteryFlyout
         readonly Timer timer;
         List<DevInfo> devs;
         Flyout flyout;
-        bool collecting;
+        volatile bool collecting;
         readonly bool noActivate;
         readonly System.Threading.ManualResetEventSlim firstSnapshot = new System.Threading.ManualResetEventSlim();
         readonly Dictionary<string, bool> lowNotified = new Dictionary<string, bool>();
@@ -281,6 +318,7 @@ namespace BatteryFlyout
                         devs = s;
                         if (s.Count > 0) firstSnapshot.Set();
                         ApplyIcon();
+                        if (flyout?.IsVisible == true) flyout.BuildContent();
                         CheckNotify(s);
                         if (manual) Program.Log("refresh done");
                     });
@@ -300,6 +338,8 @@ namespace BatteryFlyout
         // 回充到 30% 以上才重新布防,避免 19/21 读数横跳反复提醒。
         void CheckNotify(List<DevInfo> list)
         {
+            foreach (var name in lowNotified.Keys.Where(n => !list.Any(d => d.Name == n)).ToArray())
+                lowNotified.Remove(name);
             foreach (var d in list)
             {
                 if (!d.Pct.HasValue || d.Offline) continue;
@@ -309,7 +349,7 @@ namespace BatteryFlyout
                     if (lowNotified.TryGetValue(d.Name, out bool done) && done) continue;
                     lowNotified[d.Name] = true;
                     Notifier.Show(d.Name + " 电量已到 " + pct + "%，记得充电");
-                    Program.Log("notify low " + d.Name + "=" + pct);
+                    Program.Log("low battery notification");
                 }
                 else if (pct >= 30)
                 {
@@ -336,9 +376,11 @@ namespace BatteryFlyout
                 var valid = devs.Where(d => d.Pct.HasValue && !d.Offline).Select(d => d.Pct.Value).ToList();
                 int pct = valid.Count > 0 ? (int)Math.Round(valid.Min()) : -1;
 
+                string tip = pct < 0 ? "设备电量 · 暂无在线读数" : $"设备电量 · 最低 {pct}% · {valid.Count} 台在线";
+                if (tray.Text != tip) tray.Text = tip;
                 // 短路:电量没变就不重建图标,句柄增长趋零
                 if (pct == lastIconPct) return;
-                lastIconPct = pct;
+
 
                 bool low = pct >= 0 && pct <= 20;
                 var outline = low ? System.Drawing.Color.FromArgb(255, 255, 92, 92) : System.Drawing.Color.White;
@@ -369,6 +411,7 @@ namespace BatteryFlyout
                     using var src = Icon.FromHandle(hIcon);
                     var old = tray.Icon;
                     tray.Icon = (Icon)src.Clone();
+                    lastIconPct = pct;
                     old?.Dispose();
                 }
                 finally
@@ -391,14 +434,14 @@ namespace BatteryFlyout
             return path;
         }
 
-        void ShowFlyout()
+        public void ShowFlyout()
         {
-            Refresh();
+            if (devs.Count == 0) Refresh();
             if (flyout == null) flyout = new Flyout(() => devs, noActivate);
             flyout.Popup();
         }
 
-        public void Dispose() { timer?.Dispose(); tray?.Dispose(); }
+        public void Dispose() { timer.Dispose(); tray.Visible = false; tray.ContextMenuStrip?.Dispose(); tray.Icon?.Dispose(); tray.Dispose(); }
     }
 
     // ---------------- 卡片窗口 ----------------
@@ -488,6 +531,8 @@ namespace BatteryFlyout
             fadeOut = new Storyboard();
             AddFade(fadeOut, 1, 0, 120);
             fadeOut.Completed += (s, e) => Hide();
+            if (!noActivate) Deactivated += OnDeactivated;
+            KeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Escape) BeginStoryboard(fadeOut); };
         }
 
         static void AddFade(Storyboard sb, double from, double to, int ms)
@@ -501,12 +546,6 @@ namespace BatteryFlyout
         public void Popup()
         {
             BuildContent();
-            var wa = SystemParameters.WorkArea;
-            var root = (Border)Content;
-            root.Measure(new System.Windows.Size(WidthDip, double.PositiveInfinity));
-            double h = root.DesiredSize.Height + 2;   // + 上下 1px 边框
-            Left = wa.Right - Width - 16;
-            Top = wa.Bottom - h - 16;
             Opacity = 0;
             shift.Y = 24;
             Show();
@@ -514,7 +553,7 @@ namespace BatteryFlyout
             BeginStoryboard(fadeIn);
         }
 
-        void BuildContent()
+        public void BuildContent()
         {
             var root = (Border)Content;
             var stack = new StackPanel();
@@ -607,12 +646,12 @@ namespace BatteryFlyout
                 TextAlignment = TextAlignment.Right,
             });
 
-            if (!noActivate)   // --flyout 截图模式:常驻不自动收回,直到进程退出
-            {
-                Deactivated -= OnDeactivated;
-                Deactivated += OnDeactivated;
-            }
-            KeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Escape) BeginStoryboard(fadeOut); };
+            var wa = SystemParameters.WorkArea;
+
+            root.Measure(new System.Windows.Size(WidthDip, double.PositiveInfinity));
+            double h = root.DesiredSize.Height + 2;   // + 上下 1px 边框
+            Left = wa.Right - Width - 16;
+            Top = wa.Bottom - h - 16;
         }
 
         void OnDeactivated(object sender, EventArgs e) => BeginStoryboard(fadeOut);

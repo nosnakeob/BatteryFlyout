@@ -10,17 +10,23 @@ best = None
 for i in hid.enumerate(VENDOR, PRODUCT):
     if i["usage_page"] != 0xFF01:      # vendor collection,只查它
         continue
+    h = None
     try:
         h = hid.device()
         h.open_path(i["path"])
         h.set_nonblocking(False)
         h.write(list(QUERY))
         data = bytes(h.read(64, timeout_ms=1200))
-        h.close()
-        if data[:2] == b"\xaa\x30":
+        if len(data) >= 10 and 0 <= data[8] <= 100 and data[:2] == b"\xaa\x30":
             best = (data[8], data[9])
             break
     except Exception:
         pass
+    finally:
+        if h is not None:
+            try:
+                h.close()
+            except Exception:
+                pass
 
 print("MOUSE|%d|%d" % best if best else "MOUSE||")
