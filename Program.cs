@@ -3,6 +3,10 @@
 // DWM SystemBackdrop=Acrylic + 圆角 + 淡入上滑/失焦收回。
 // 数据源: HID 接收器与 Windows 蓝牙设备属性。
 using System;
+using InkBrush=System.Windows.Media.Brush;
+using W=System.Windows;
+using WC=System.Windows.Controls;
+using Media=System.Windows.Media;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -79,6 +83,7 @@ namespace BatteryFlyout
         public string Emoji, Name;
         public double? Pct;
         public bool Offline;
+        public DateTime Seen;
     }
 
     // 自建采集:鼠标 = YJX-CHIP 协议直读(Python/hidapi),耳机 = WinRT 电池(PowerShell)。
@@ -110,7 +115,7 @@ namespace BatteryFlyout
             {
                 Emoji = "🖱",
                 Name = "无线鼠标",
-                Pct = mv.Pct,
+                Pct = mv.Pct, Seen = mv.Seen,
                 Offline = mv.Pct == null || (now - mv.Seen).TotalSeconds > 600,
             });
             foreach (var kv in cache.Where(k => k.Key.StartsWith("bt:", StringComparison.Ordinal))
@@ -121,7 +126,7 @@ namespace BatteryFlyout
                 {
                     Emoji = GuessEmoji(nm),
                     Name = nm,
-                    Pct = kv.Value.Pct,
+                    Pct = kv.Value.Pct, Seen = kv.Value.Seen,
                     Offline = kv.Value.Pct == null || (now - kv.Value.Seen).TotalSeconds > 600,
                 });
             }
@@ -318,7 +323,7 @@ namespace BatteryFlyout
                         devs = s;
                         if (s.Count > 0) firstSnapshot.Set();
                         ApplyIcon();
-                        if (flyout?.IsVisible == true) flyout.BuildContent();
+                        flyout?.Updated();
                         CheckNotify(s);
                         if (manual) Program.Log("refresh done");
                     });
@@ -326,6 +331,7 @@ namespace BatteryFlyout
                 catch (Exception ex)
                 {
                     Program.Log("refresh ERR: " + ex.Message);
+                    Application.Current?.Dispatcher.BeginInvoke(new Action(()=>flyout?.Updated()));
                 }
                 finally
                 {
@@ -368,6 +374,37 @@ namespace BatteryFlyout
         int lastIconPct = int.MinValue;   // 上次绘制的电量值,相同则跳过重建
 
         // 图标 = 电池外形,内部按最低电量填充(低电变红)
+    static System.Drawing.Color Tone(int n) { return System.Drawing.Color.FromArgb(255,(n>>16)&255,(n>>8)&255,n&255); }
+    static void Tile(Graphics g,float x,float y,float w,float h,float r,int a,int b) {
+        float d=Math.Min(2*r,Math.Min(w,h));
+        using(var p=new GraphicsPath())
+        using(var fill=new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(x-1,y-1,w+2,h+2),Tone(a),Tone(b),70f)){
+            p.AddArc(x,y,d,d,180,90); p.AddArc(x+w-d,y,d,d,270,90);
+            p.AddArc(x+w-d,y+h-d,d,d,0,90); p.AddArc(x,y+h-d,d,d,90,90);
+            p.CloseFigure(); g.FillPath(fill,p);
+        }
+    }
+    static Bitmap Glyph(int pct) {
+        using(var large=new Bitmap(128,128))
+        using(var g=Graphics.FromImage(large)){
+            g.ScaleTransform(4,4); g.SmoothingMode=SmoothingMode.AntiAlias;
+            bool low=pct>=0 && pct<=20;
+            Tile(g,25,11,7,10,3,0xC7DEE9,0x829DB7);
+            Tile(g,26,12,5,8,2,0x385574,0x163053);
+            Tile(g,0,5,29,22,6,low?0xFF9E92:0xE0F6FF,low?0xFF5653:0x91B0C9);
+            Tile(g,1.5f,6.5f,26,19,4.6f,low?0x9E2535:0x203958,low?0x681128:0x0C203B);
+            if(pct<0) Tile(g,8,14.5f,13,3,1.5f,0xFFFFFF,0xDAEAF8);
+            else if(pct>0) Tile(g,4,9,Math.Max(3.6f,21*Math.Min(100,pct)/100f),14,2.3f,
+                low?0xFFAD88:0x61FFDD,low?0xFF4840:0x19CDAB);
+            var result=new Bitmap(32,32);
+            using(var dest=Graphics.FromImage(result)){
+                dest.InterpolationMode=InterpolationMode.HighQualityBicubic;
+                dest.PixelOffsetMode=PixelOffsetMode.Half;
+                dest.DrawImage(large,new Rectangle(0,0,32,32),0,0,128,128,GraphicsUnit.Pixel);
+            }
+            return result;
+        }
+    }
         void ApplyIcon()
         {
             try
@@ -376,33 +413,13 @@ namespace BatteryFlyout
                 var valid = devs.Where(d => d.Pct.HasValue && !d.Offline).Select(d => d.Pct.Value).ToList();
                 int pct = valid.Count > 0 ? (int)Math.Round(valid.Min()) : -1;
 
-                string tip = pct < 0 ? "设备电量 · 暂无在线读数" : $"设备电量 · 最低 {pct}% · {valid.Count} 台在线";
+                string tip = pct < 0 ? "设备电量 · 暂无近期读数" : $"设备电量 · 最低 {pct}% · {valid.Count} 台有读数";
                 if (tray.Text != tip) tray.Text = tip;
                 // 短路:电量没变就不重建图标,句柄增长趋零
                 if (pct == lastIconPct) return;
 
 
-                bool low = pct >= 0 && pct <= 20;
-                var outline = low ? System.Drawing.Color.FromArgb(255, 255, 92, 92) : System.Drawing.Color.White;
-                var fillColor = low ? System.Drawing.Color.FromArgb(255, 255, 92, 92) : System.Drawing.Color.FromArgb(255, 76, 194, 255);
-
-                using var bmp = new Bitmap(32, 32);
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    using (var pen = new System.Drawing.Pen(outline, 2f))
-                    using (var body = RoundedRect(new Rectangle(4, 9, 21, 14), 3))
-                        g.DrawPath(pen, body);
-                    using (var cap = new SolidBrush(outline))
-                        g.FillRectangle(cap, 26, 13, 3, 6);
-                    if (pct > 0)
-                    {
-                        int w = (int)Math.Max(2.0, 17.0 * Math.Min(100, pct) / 100.0);
-                        using var fillBrush = new SolidBrush(fillColor);
-                        using (var inner = RoundedRect(new Rectangle(6, 11, w, 10), 2))
-                            g.FillPath(fillBrush, inner);
-                    }
-                }
+                using var bmp = Glyph(pct);
                 // 用 Clone 拿到独立 Icon,随后立刻 DestroyIcon 释放原始 HICON;
                 // 这样交给 tray 的是托管副本,不依赖 GDI 句柄存活。
                 IntPtr hIcon = bmp.GetHicon();
@@ -411,6 +428,7 @@ namespace BatteryFlyout
                     using var src = Icon.FromHandle(hIcon);
                     var old = tray.Icon;
                     tray.Icon = (Icon)src.Clone();
+                    if (lastIconPct == int.MinValue) Program.Log("tray glyph applied");
                     lastIconPct = pct;
                     old?.Dispose();
                 }
@@ -437,7 +455,7 @@ namespace BatteryFlyout
         public void ShowFlyout()
         {
             if (devs.Count == 0) Refresh();
-            if (flyout == null) flyout = new Flyout(() => devs, noActivate);
+            if (flyout == null) flyout = new Flyout(() => devs, noActivate, () => Refresh(true));
             flyout.Popup();
         }
 
@@ -447,213 +465,135 @@ namespace BatteryFlyout
     // ---------------- 卡片窗口 ----------------
     class Flyout : Window
     {
-        const double WidthDip = 340;
+        const double WidthDip = 380;
         readonly Func<List<DevInfo>> source;
-        readonly Storyboard fadeIn, fadeOut;
-        readonly System.Windows.Media.TranslateTransform shift;
         readonly bool noActivate;
-
-        [DllImport("dwmapi.dll")]
-        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-
-        [DllImport("user32.dll")]
-        static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct AccentPolicy { public int AccentState, AccentFlags; public uint GradientColor; public int AnimationId; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct WindowCompositionAttributeData { public int Attribute; public IntPtr Data; public int SizeOfData; }
-
-        // 着色亚克力(ACCENT_ENABLE_ACRYLICBLURBEHIND):不随系统主题变色,锁定深色玻璃
-        void EnableAcrylic()
-        {
-            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            var accent = new AccentPolicy
-            {
-                AccentState = 4,               // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                GradientColor = 0xB4FFFFFFu,   // ABGR:70% 白 tint(浅色玻璃)
-            };
-            IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(accent));
-            Marshal.StructureToPtr(accent, ptr, false);
-            var data = new WindowCompositionAttributeData
-            {
-                Attribute = 19,                // WCA_ACCENT_POLICY
-                Data = ptr,
-                SizeOfData = Marshal.SizeOf(accent),
-            };
-            SetWindowCompositionAttribute(hwnd, ref data);
-            Marshal.FreeHGlobal(ptr);
-        }
-
-        public Flyout(Func<List<DevInfo>> source, bool noActivate = false)
-        {
-            this.source = source;
-            WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
-            Background = System.Windows.Media.Brushes.Transparent;
-            ResizeMode = ResizeMode.NoResize;
-            ShowInTaskbar = false;
-            Topmost = true;
-            ShowActivated = !noActivate;   // --flyout 截图模式:不抢焦点
-            this.noActivate = noActivate;
-            Width = WidthDip;
-            SizeToContent = SizeToContent.Height;
-
-            // 深色着色亚克力;失败则退化为近实心深色
-            try
-            {
-                SourceInitialized += (s, e) => EnableAcrylic();
-            }
-            catch { }
-
-            var root = new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                Background = new SolidColorBrush(Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(0x28, 0x00, 0x00, 0x00)),
-                BorderThickness = new Thickness(1),
-            };
-            Content = root;
-
-            shift = new System.Windows.Media.TranslateTransform(0, 24);
-            root.RenderTransform = shift;   // 顶层 Window 不支持 RenderTransform,位移落在内容 Border 上
-
-            fadeIn = new Storyboard();
-            AddFade(fadeIn, 0, 1, 160);
-            var yAnim = new DoubleAnimation(24, 0, TimeSpan.FromMilliseconds(220))
-            { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-            Storyboard.SetTarget(yAnim, root);
-            Storyboard.SetTargetProperty(yAnim,
-                new PropertyPath("RenderTransform.Y"));
-            fadeIn.Children.Add(yAnim);
-
-            fadeOut = new Storyboard();
-            AddFade(fadeOut, 1, 0, 120);
-            fadeOut.Completed += (s, e) => Hide();
-            if (!noActivate) Deactivated += OnDeactivated;
-            KeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Escape) BeginStoryboard(fadeOut); };
-        }
-
-        static void AddFade(Storyboard sb, double from, double to, int ms)
-        {
-            var a = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(ms))
-            { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-            Storyboard.SetTargetProperty(a, new PropertyPath("Opacity"));
-            sb.Children.Add(a);
-        }
-
-        public void Popup()
-        {
-            BuildContent();
-            Opacity = 0;
-            shift.Y = 24;
-            Show();
-            if (!noActivate) Activate();
-            BeginStoryboard(fadeIn);
-        }
-
-        public void BuildContent()
-        {
-            var root = (Border)Content;
-            var stack = new StackPanel();
-            root.Child = stack;
-
-            stack.Children.Add(new TextBlock
-            {
-                Text = "设备电量",
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x5C, 0x5C, 0x5C)),
-                Margin = new Thickness(18, 14, 18, 6),
-                FontWeight = FontWeights.SemiBold,
-            });
-
-            var devs = source() ?? new List<DevInfo>();
-            if (devs.Count == 0)
-            {
-                stack.Children.Add(new TextBlock
-                {
-                    Text = "无设备数据",
-                    FontSize = 13,
-                    Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x5C, 0x5C, 0x5C)),
-                    Margin = new Thickness(18, 8, 18, 16),
-                });
-            }
-            foreach (var d in devs)
-            {
-                var row = new Grid { Margin = new Thickness(18, 6, 18, 8) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var name = new StackPanel { Orientation = MOrientation.Horizontal };
-                name.Children.Add(new TextBlock
-                { Text = d.Emoji + "  ", FontSize = 15, FontFamily = new MFontFamily("Segoe UI Emoji") });
-                name.Children.Add(new TextBlock
-                {
-                    Text = d.Name + (d.Offline ? "(离线)" : ""),
-                    FontSize = 14,
-                    FontFamily = new MFontFamily("Segoe UI Variable Display, Segoe UI"),
-                    Foreground = new SolidColorBrush(d.Offline
-                        ? Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A) : Color.FromArgb(0xFF, 0x1B, 0x1B, 0x1B)),
-                });
-                Grid.SetColumn(name, 0);
-                row.Children.Add(name);
-
-                var pct = new TextBlock
-                {
-                    Text = d.Pct.HasValue ? Math.Round(d.Pct.Value) + "%" : "--",
-                    FontSize = 15,
-                    FontWeight = FontWeights.SemiBold,
-                    FontFamily = new MFontFamily("Segoe UI Variable Display, Segoe UI"),
-                    Foreground = new SolidColorBrush(d.Offline
-                        ? Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A) : Color.FromArgb(0xFF, 0x1B, 0x1B, 0x1B)),
-                };
-                Grid.SetColumn(pct, 1);
-                row.Children.Add(pct);
-
-                var bar = new Border
-                {
-                    Height = 5,
-                    CornerRadius = new CornerRadius(2.5),
-                    Background = new SolidColorBrush(Color.FromArgb(0xFF, 0xE2, 0xE2, 0xE2)),
-                };
-                var barRow = new Grid { Margin = new Thickness(18, 8, 18, 0) };
-                barRow.Children.Add(bar);
-                if (d.Pct.HasValue && !d.Offline)
-                {
-                    var fill = new Border
-                    {
-                        CornerRadius = new CornerRadius(2.5),
-                        Background = new SolidColorBrush(d.Pct.Value <= 20
-                            ? Color.FromArgb(0xFF, 0xE8, 0x11, 0x23) : Color.FromArgb(0xFF, 0x00, 0x67, 0xC0)),
-                        HorizontalAlignment = MHA.Left,
-                        Width = Math.Max(2, (WidthDip - 36) * Math.Min(100, d.Pct.Value) / 100),
-                    };
-                    bar.Child = fill;
+        readonly Action refresh;
+        readonly Border root;
+        readonly bool hc = SystemParameters.HighContrast;
+        readonly ScrollViewer list = new ScrollViewer { HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
+        bool refreshing;
+        internal bool Acrylic {get; private set;}
+        static SolidColorBrush Brush(string c)=>new SolidColorBrush((Color)Media.ColorConverter.ConvertFromString(c));
+        InkBrush Fore=>hc?W.SystemColors.WindowTextBrush:Brush("#122B40");
+        InkBrush Sub=>hc?Fore:Brush("#50687B");
+        InkBrush Link=>hc?Fore:Brush("#08659C");
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int k,ref int v,int n);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,int k,out int v,int n);
+        [StructLayout(LayoutKind.Sequential)]struct Margins{public int l,r,t,b;}
+        [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr h,ref Margins v);
+        void Glass(){
+            if(hc)return;
+            try{
+                var h=new W.Interop.WindowInteropHelper(this).Handle;
+                int round=2,light=0,acrylic=3;
+                DwmSetWindowAttribute(h,33,ref round,4);
+                if(Convert.ToInt32(Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","EnableTransparency",1))==0)return;
+                DwmSetWindowAttribute(h,20,ref light,4);
+                var m=new Margins{l=-1,r=-1,t=-1,b=-1};
+                if(DwmExtendFrameIntoClientArea(h,ref m)==0&&DwmSetWindowAttribute(h,38,ref acrylic,4)==0&&DwmGetWindowAttribute(h,38,out int actual,4)==0&&actual==3){
+                    W.Interop.HwndSource.FromHwnd(h).CompositionTarget.BackgroundColor=Colors.Transparent;
+                    Background=Media.Brushes.Transparent;
+                    Acrylic=true;
                 }
-                var cell = new StackPanel();
-                cell.Children.Add(row);
-                cell.Children.Add(barRow);
-                stack.Children.Add(cell);
-            }
-
-            stack.Children.Add(new TextBlock
-            {
-                Text = DateTime.Now.ToString("HH:mm"),
-                FontSize = 10,
-                Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x66, 0x66, 0x66)),
-                Margin = new Thickness(18, 2, 18, 10),
-                TextAlignment = TextAlignment.Right,
-            });
-
-            var wa = SystemParameters.WorkArea;
-
-            root.Measure(new System.Windows.Size(WidthDip, double.PositiveInfinity));
-            double h = root.DesiredSize.Height + 2;   // + 上下 1px 边框
-            Left = wa.Right - Width - 16;
-            Top = wa.Bottom - h - 16;
+            }catch{ }
         }
-
-        void OnDeactivated(object sender, EventArgs e) => BeginStoryboard(fadeOut);
+        public Flyout(Func<List<DevInfo>> source,bool noActivate=false,Action refresh=null){
+            this.source=source;this.noActivate=noActivate;this.refresh=refresh;
+            Title="设备电量";Width=WidthDip;WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;
+            ShowInTaskbar=false;Topmost=true;ShowActivated=!noActivate;
+            UseLayoutRounding=true;FontFamily=new MFontFamily("Microsoft YaHei UI");
+            Background=hc?W.SystemColors.WindowBrush:Brush("#EDF5FB");
+            root=new Border{
+                CornerRadius=new CornerRadius(9),BorderThickness=new Thickness(1),
+                BorderBrush=hc?Fore:Brush("#BEFFFFFF"),
+                Background=hc?Background:new Media.LinearGradientBrush(new GradientStopCollection{
+                    new GradientStop(Brush("#96F8FFFF").Color,0),new GradientStop(Brush("#6FCDEAFF").Color,.65),new GradientStop(Brush("#6EEDEFFF").Color,1)},32)};
+            Content=root;
+            SourceInitialized+=(_,_)=>Glass();
+            if(!noActivate)Deactivated+=(_,_)=>Hide();
+            PreviewKeyDown+=(_,e)=>{if(e.Key==W.Input.Key.Escape)Hide();};
+        }
+        TextBlock Label(string str,double size,InkBrush color,bool bold=false)=>new TextBlock{
+            Text=str,FontSize=size,Foreground=color,FontWeight=bold?FontWeights.SemiBold:FontWeights.Normal,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis,TextWrapping=TextWrapping.NoWrap
+        };
+        WC.Button ControlButton(string glyph,string name,Action click){
+            var b=new WC.Button{Content=glyph,Width=32,Height=32,VerticalAlignment=VerticalAlignment.Center,Background=Media.Brushes.Transparent,BorderThickness=new Thickness(0),FontFamily=new MFontFamily("Segoe MDL2 Assets"),FontSize=14,Foreground=Link,ToolTip=name,Cursor=W.Input.Cursors.Hand};
+            W.Automation.AutomationProperties.SetName(b,name);
+            b.Click+=(_,_)=>click();DockPanel.SetDock(b,WC.Dock.Right);return b;
+        }
+        FrameworkElement Symbol(string device,InkBrush color){
+            string data=device switch{
+              "🖱"=>"M5,8 C5,0 19,0 19,8 L19,16 C19,24 5,24 5,16 Z M12,6 L12,10",
+              "🎧"=>"M3,14 V11 C3,-1 21,-1 21,11 V14 M3,13 H7 V21 H5 Q3,21 3,19 Z M21,13 H17 V21 H19 Q21,21 21,19 Z",
+              "⌨"=>"M2,5 H22 V19 H2 Z M6,9 H7 M11,9 H12 M16,9 H17 M6,12 H7 M11,12 H12 M16,12 H17 M8,15 H16",
+              _=>"M2,6 H20 V18 H2 Z M22,10 V14 M6,10 V14 M10,10 V14 M14,10 V14"
+            };
+            var path=new W.Shapes.Path{Data=Geometry.Parse(data),Stroke=color,StrokeThickness=1.8,StrokeLineJoin=PenLineJoin.Round,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,Width=24,Height=24,HorizontalAlignment=MHA.Center,VerticalAlignment=VerticalAlignment.Center};
+            return new Border{Child=path,Background=hc?W.SystemColors.WindowBrush:Brush("#83FFFFFF"),CornerRadius=new CornerRadius(13),Width=42,Height=42,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,14,0)};
+        }
+        FrameworkElement Device(DevInfo d){
+            bool known=d.Pct.HasValue&&double.IsFinite(d.Pct.Value)&&d.Pct.Value>=0&&d.Pct.Value<=100;
+            bool stale=known&&(d.Offline||(DateTime.UtcNow-d.Seen).TotalMinutes>10);
+            int pct=known?(int)Math.Round(d.Pct.Value):0;
+            bool low=known&&!stale&&pct<=20;
+            var color=hc?Fore:!known||stale?Sub:Brush(pct==0?"#B52837":low?"#AA500C":d.Emoji=="🖱"?"#007E72":d.Emoji=="🎧"?"#3366C0":"#6254AC");
+            var seen=d.Seen.ToLocalTime();
+            var time=seen.ToString(seen.Date==DateTime.Today?"HH:mm:ss":"MM/dd HH:mm");
+            var note=!known?"暂未获取电量":stale?"超过 10 分钟未更新  ·  "+time: (pct==0?"电量耗尽  ·  ":low?"低电量  ·  ":"")+time+" 读取";
+            string value=!known?"—":(stale?"上次 ":"")+pct+"%";
+            var body=new DockPanel{Margin=new Thickness(20,11,21,11),Focusable=true,ToolTip=d.Name+"  "+value+"  "+note};
+            W.Automation.AutomationProperties.SetName(body,(string)body.ToolTip);
+            body.GotKeyboardFocus+=(_,_)=>{body.BringIntoView();((WC.ToolTip)body.Tag).IsOpen=true;};
+            body.LostKeyboardFocus+=(_,_)=>((WC.ToolTip)body.Tag).IsOpen=false;
+            body.Tag=new WC.ToolTip{Content=body.ToolTip,PlacementTarget=body,Placement=W.Controls.Primitives.PlacementMode.Top};
+            body.Children.Add(Symbol(d.Emoji,color));
+            var fields=new StackPanel();
+            var top=new DockPanel{Height=30};
+            var v=Label(value,stale?15:21,low?color:stale?Sub:Fore,true);v.Margin=new Thickness(9,0,0,0);
+            if(!stale)v.FontFamily=new MFontFamily("Segoe UI");
+            DockPanel.SetDock(v,WC.Dock.Right);top.Children.Add(v);
+            top.Children.Add(Label(d.Name,15,Fore,true));fields.Children.Add(top);
+            var track=new Grid{Height=6,Margin=new Thickness(0,6,0,7)};
+            track.Children.Add(new Border{CornerRadius=new CornerRadius(3),Background=hc?W.SystemColors.WindowBrush:Brush("#19234661"),BorderThickness=new Thickness(hc||low&&pct==0?1:0),BorderBrush=color});
+            if(stale||!known)track.Children.Add(new W.Shapes.Rectangle{StrokeDashArray=new DoubleCollection{3,3},Stroke=color,RadiusX=3,RadiusY=3,StrokeThickness=1});
+            else if(pct>0){
+                var fill=new Border{CornerRadius=new CornerRadius(3),HorizontalAlignment=MHA.Left,Background=hc?W.SystemColors.HighlightBrush:color};
+                track.SizeChanged+=(_,_)=>fill.Width=track.ActualWidth*pct/100d;
+                track.Children.Add(fill);
+            }
+            fields.Children.Add(track);fields.Children.Add(Label(note,12,low?color:Sub,low));body.Children.Add(fields);
+            return body;
+        }
+        public void Popup(){
+            new W.Interop.WindowInteropHelper(this).EnsureHandle();
+            BuildContent();Show();if(!noActivate)Activate();
+            if(SystemParameters.ClientAreaAnimation&&!hc)root.BeginAnimation(OpacityProperty,new DoubleAnimation(.55,1,TimeSpan.FromMilliseconds(135)));
+        }
+        public void BuildContent(){
+            var devs=source()??new List<DevInfo>();
+            var a=Screen.FromPoint(System.Windows.Forms.Cursor.Position).WorkingArea;
+            var src=W.Interop.HwndSource.FromHwnd(new W.Interop.WindowInteropHelper(this).Handle);
+            var m=src?.CompositionTarget?.TransformFromDevice??Media.Matrix.Identity;
+            var box=new StackPanel();
+            root.Child=null;
+            if(list.Parent is WC.Panel previous)previous.Children.Remove(list);
+            var header=new DockPanel{Height=55,Margin=new Thickness(20,0,12,0)};
+            header.Children.Add(ControlButton("\uE711","关闭",Hide));
+            var reload=ControlButton("\uE72C","刷新电量",()=>{if(!refreshing&&refresh!=null){refreshing=true;refresh();BuildContent();}});
+            header.Children.Add(reload);
+            int fresh=devs.Count(d=>d.Pct.HasValue&&!d.Offline&&(DateTime.UtcNow-d.Seen).TotalMinutes<=10);
+            var count=Label(refreshing?"刷新中…":$"{fresh} / {devs.Count} 台有读数",12,Sub);count.Margin=new Thickness(0,0,10,0);DockPanel.SetDock(count,WC.Dock.Right);header.Children.Add(count);
+            header.Children.Add(Label("设备电量",20,Fore,true));box.Children.Add(header);
+            box.Children.Add(new Border{Height=1,Background=hc?Fore:Brush("#23224B68"),Margin=new Thickness(21,0,21,0)});
+            var stack=new StackPanel();
+            if(devs.Count==0)stack.Children.Add(new Border{Child=Label("正在读取设备电量…",14,Sub),Margin=new Thickness(21,18,21,18)});
+            foreach(var d in devs)stack.Children.Add(Device(d));
+            list.MaxHeight=Math.Max(92,Math.Min(480,a.Height*m.M22-116));
+            list.Content=stack;box.Children.Add(list);root.Child=box;
+            root.Measure(new W.Size(WidthDip,double.PositiveInfinity));Height=Math.Ceiling(root.DesiredSize.Height)+6;
+            Left=a.Right*m.M11-Width-12;Top=a.Bottom*m.M22-Height-12;
+        }
+        public void Updated(){refreshing=false;if(IsVisible)BuildContent();}
     }
 }
